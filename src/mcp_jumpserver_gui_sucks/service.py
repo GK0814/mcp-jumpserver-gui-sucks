@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import getpass
+import sys
+import warnings
 from datetime import UTC, datetime
 from typing import Any
+
+import httpx
 
 from . import __version__
 from .auth_refresh import (
@@ -10,6 +16,7 @@ from .auth_refresh import (
     maybe_refresh_terminal_cookie_session,
 )
 from .auth_state import AuthState
+from .cli_login import run_cli_login
 from .client import JumpServerClient
 from .config import (
     APP_NAME,
@@ -29,8 +36,9 @@ from .config import (
     VERIFY_TLS_ENV_NAME,
     Settings,
 )
-from .errors import MissingAuthStateError, TargetResolutionError
+from .errors import JumpServerMCPError, MissingAuthStateError, TargetResolutionError
 from .koko import probe_koko_terminal
+from .password_store import get_password as get_stored_password
 from .session_store import SessionStore
 from .sftp_manager import get_sftp_session_manager
 from .terminal_manager import get_terminal_session_manager
@@ -199,12 +207,71 @@ async def ensure_terminal_auth_state(
             "No persisted cookie-backed web session is available for terminal access. "
             "Re-run the CLI login flow to renew the KoKo terminal session."
         )
-    refresh_result = await maybe_refresh_terminal_cookie_session(
-        settings,
-        auth_state,
-        refresh_window_seconds=COOKIE_REFRESH_WINDOW_SECONDS,
-        force=force_refresh,
-    )
+    try:
+        refresh_result = await maybe_refresh_terminal_cookie_session(
+            settings,
+            auth_state,
+            refresh_window_seconds=COOKIE_REFRESH_WINDOW_SECONDS,
+            force=force_refresh,
+        )
+    except TerminalSessionRefreshRequiredError as exc:
+        username = str(auth_state.metadata.get("username", "")).strip()
+        credential_key = str(auth_state.metadata.get("password_credential_key", "")).strip()
+        if not username:
+            raise
+        try:
+            password = get_stored_password(
+                base_url=auth_state.base_url or settings.base_url,
+                username=username,
+                service=credential_key or APP_NAME,
+            )
+        except RuntimeError as store_error:
+            raise TerminalSessionRefreshRequiredError(
+                "The terminal web session expired and the OS credential store could not be read. "
+                f"Run the interactive CLI login flow. Details: {store_error}"
+            ) from exc
+        if password is None:
+            raise
+
+        try:
+            with warnings.catch_warnings():
+                if not sys.stdin.isatty():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                login_result = await asyncio.to_thread(
+                    run_cli_login,
+                    settings,
+                    base_url=auth_state.base_url or settings.base_url,
+                    username=username,
+                    password=password,
+                    org_id=settings.org_id or auth_state.headers.get("X-JMS-ORG", ""),
+                )
+        except (
+            JumpServerMCPError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            getpass.GetPassWarning,
+            httpx.HTTPError,
+        ) as login_error:
+            raise TerminalSessionRefreshRequiredError(
+                "The terminal web session expired and automatic re-login could not complete. "
+                "If JumpServer requested a captcha or MFA, run the CLI login command from "
+                f"PowerShell. Details: {login_error}"
+            ) from exc
+
+        login_result.auth_state.metadata["password_credential_key"] = credential_key
+        refresh_result = await maybe_refresh_terminal_cookie_session(
+            settings,
+            login_result.auth_state,
+            refresh_window_seconds=COOKIE_REFRESH_WINDOW_SECONDS,
+            force=True,
+        )
+        auth_state = refresh_result.auth_state
+        store.save(auth_state)
+        refresh_payload.update(refresh_result.to_dict())
+        refresh_payload["automatic_login"] = True
+        return settings, store, auth_state, refresh_payload
+
     refreshed_auth_state = refresh_result.auth_state
     refresh_payload.update(refresh_result.to_dict())
     if refresh_result.refreshed:

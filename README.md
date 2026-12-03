@@ -26,9 +26,7 @@ The main CLI and MCP chain is working against a real JumpServer instance:
 - remote directory listing, metadata, directory creation, upload, download, rename, and deletion
 - explicit overwrite and recursive-delete safety gates for file operations
 
-The current implementation is usable, but it is not feature-complete yet. The most important known limitation is:
-
-- terminal access still depends on a valid cookie-backed web session, so a fully expired terminal session still requires a fresh `login` run with MFA
+The current implementation is usable, but it is not feature-complete yet. Terminal access still depends on a cookie-backed web session. When the session expires, the MCP can log in again with a password stored in the Windows Credential Manager if JumpServer does not request an interactive challenge. Captcha or MFA challenges still require an interactive CLI login.
 
 Terminal-oriented entry points now accept either the concrete JumpServer account ID/alias required by the API or a user-facing account reference such as `root`, `test-root`, or the account username. The MCP resolves that reference to the concrete per-asset account ID before opening terminal sessions or creating connection tokens.
 
@@ -64,7 +62,7 @@ Do not put live session secrets, cookies, or MFA values into MCP client config f
 3. Let the tool persist auth state into the user-scoped application state directory.
 4. Start the MCP server from Codex or Claude.
 
-When the live JumpServer deployment enables a login captcha challenge, the CLI login command saves the captcha image under `/private/tmp/` and opens it with the system image viewer before prompting for the captcha value in the terminal.
+When the live JumpServer deployment enables a login captcha challenge, the CLI login command saves the image in the platform temporary directory and opens it with the system image viewer before prompting for the captcha value in the terminal. On Windows it uses the default image viewer.
 
 By default, persisted auth state lives under the platform-specific user application state directory:
 

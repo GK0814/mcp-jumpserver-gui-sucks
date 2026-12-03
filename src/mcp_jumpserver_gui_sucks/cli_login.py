@@ -3,9 +3,11 @@ from __future__ import annotations
 import getpass
 import logging
 import re
+import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from html import unescape
-from typing import Any, Iterable
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -98,7 +100,11 @@ def prompt_choice(title: str, choices: Iterable[str]) -> str:
         raise LoginFlowError(f"No selectable options were returned for {title}.")
     if len(options) == 1:
         return options[0]
-
+    if not sys.stdin.isatty():
+        raise LoginFlowError(
+            "JumpServer requires an MFA choice, but no interactive terminal is available. "
+            "Run the login command from PowerShell to complete this challenge."
+        )
     print(title)
     for index, option in enumerate(options, start=1):
         print(f"{index}. {option}")
@@ -228,12 +234,20 @@ class JumpServerCLILogin:
 
         LOGGER.info("Captcha challenge detected for the CLI web login flow.")
         saved_path, open_error = save_and_open_captcha_challenge(challenge)
-        print(f"Captcha challenge image saved to {saved_path}")
+        print(f"Captcha challenge image saved to {saved_path}", file=sys.stderr, flush=True)
         if open_error:
-            print(f"Could not open the captcha image automatically: {open_error}")
+            print(
+                f"Could not open the captcha image automatically: {open_error}",
+                file=sys.stderr,
+                flush=True,
+            )
         else:
-            print("Opened the captcha image in the system viewer.")
-        print("If the captcha image shows a math expression, enter the computed result.")
+            print("Opened the captcha image in the system viewer.", file=sys.stderr, flush=True)
+        print(
+            "If the captcha image shows a math expression, enter the computed result.",
+            file=sys.stderr,
+            flush=True,
+        )
 
         captcha_code = getpass.getpass("Enter captcha answer: ").strip()
         if not captcha_code:

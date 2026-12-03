@@ -44,6 +44,49 @@ is available, this mode fails instead of reading challenge answers from stdin.
 The supplied password is not added to auth state, login results, or application
 logs.
 
+### Windows Credential Store
+
+On Windows, `login --credential-key <name> --save-password` stores the password in the
+Windows Credential Manager through the operating-system keyring backend. The credential is
+scoped to the JumpServer base URL and username. The password is not written to the auth-state
+file, command-line arguments, or application logs.
+
+Run the first login from an interactive PowerShell window so any captcha or MFA prompt can be
+completed:
+
+```powershell
+uv run mcp-jumpserver-gui-sucks login `
+  --base-url https://jumpserver.example.com `
+  --username alice `
+  --credential-key jms-work `
+  --save-password
+```
+
+Before starting an MCP server from an interactive launcher, this command refreshes a still-valid
+cookie session and uses the saved password to establish a new one when JumpServer has rejected
+the old session:
+
+```powershell
+uv run mcp-jumpserver-gui-sucks refresh-session `
+  --force `
+  --login-if-expired `
+  --credential-key jms-work
+```
+
+The repository includes `examples/login.ps1` to create the saved-password entry and
+`examples/ensure-session.ps1` to refresh the Cookie session or recover it after expiration. Both
+commands should be run from PowerShell before starting an MCP server when interactive challenges
+may be needed.
+
+If JumpServer presents a captcha or MFA challenge, the recovery command opens the captcha image
+with the Windows default image viewer and asks for the answer in the terminal. Run the recovery
+command interactively. An MCP stdio process cannot safely receive an interactive answer through
+its protocol streams.
+
+To replace or remove a saved password, use Windows Credential Manager. The credential service
+name is the selected `--credential-key`, or `mcp-jumpserver-gui-sucks` when the default is used.
+The encoded base URL and username identify the account entry.
+
 The optional [login script](../examples/login.sh) stores the password as plaintext
 in a local shell variable and checks the persisted session before a fresh login.
 Copy it outside the repository, fill in the URL, username, and password, and set

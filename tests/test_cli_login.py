@@ -117,6 +117,29 @@ def test_default_login_still_prompts_for_password(
     assert login_flow["codes"] == ["123456", "654321"]
 
 
+def test_login_reads_and_saves_password_through_credential_store(
+    monkeypatch: Any,
+    login_flow: dict[str, Any],
+) -> None:
+    replies = iter(["credential-store-password", "123456", "654321"])
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _label: next(replies))
+    saved: list[dict[str, str]] = []
+    monkeypatch.setattr(cli, "get_stored_password", lambda **_kwargs: None)
+    monkeypatch.setattr(cli, "set_stored_password", lambda **kwargs: saved.append(kwargs))
+
+    assert cli.main(login_args("--credential-key", "jms-work", "--save-password")) == 0
+
+    assert login_flow["passwords"] == ["credential-store-password"]
+    assert saved == [
+        {
+            "base_url": "https://jumpserver.example.com",
+            "username": "alice",
+            "password": "credential-store-password",
+            "service": "jms-work",
+        }
+    ]
+
+
 @pytest.mark.parametrize("password_input", ["", "\n", "\r\n"])
 def test_empty_piped_password_fails_before_login(
     monkeypatch: Any,

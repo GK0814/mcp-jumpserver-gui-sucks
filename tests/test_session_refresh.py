@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -128,6 +129,7 @@ def test_corrupt_state_does_not_request_fresh_login(
         (130, 0, 130, ["refresh-session"]),
     ],
 )
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Requires bash to run the example shell script")
 def test_login_script_only_reauthenticates_for_auth_failure(
     tmp_path: Path,
     refresh_status: int,
