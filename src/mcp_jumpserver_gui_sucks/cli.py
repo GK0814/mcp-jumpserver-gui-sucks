@@ -10,12 +10,16 @@ import warnings
 from collections.abc import Sequence
 from urllib.parse import urlparse
 
+import httpx
+
 from .auth_refresh import TerminalSessionRefreshRequiredError
 from .auth_state import AuthState, CookieState
 from .cli_login import run_cli_login
-from .config import Settings
-from .errors import MissingAuthStateError
+from .config import APP_NAME, Settings
+from .errors import JumpServerMCPError, MissingAuthStateError
 from .logging_utils import configure_logging
+from .password_store import get_password as get_stored_password
+from .password_store import set_password as set_stored_password
 from .service import (
     acquire_terminal_session_payload,
     build_paths_payload,
@@ -56,6 +60,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force a user-session keepalive request even when the session cookie is not near expiry.",
     )
+    refresh_session_parser.add_argument(
+        "--login-if-expired",
+        action="store_true",
+        help="On an expired cookie, log in using the saved OS credential-store password.",
+    )
+    refresh_session_parser.add_argument(
+        "--credential-key",
+        default="",
+        help="Credential-store service name. Defaults to the application name.",
+    )
+    refresh_session_parser.add_argument(
+        "--username",
+        default="",
+        help="JumpServer username. Defaults to the username stored in auth state.",
+    )
 
     login_parser = subparsers.add_parser(
         "login",
@@ -74,6 +93,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--password-stdin",
         action="store_true",
         help="Read one password line from piped stdin; MFA still requires an interactive terminal.",
+    )
+    login_parser.add_argument(
+        "--credential-key",
+        default="",
+        help="Read the password from the OS credential store for this login.",
+    )
+    login_parser.add_argument(
+        "--save-password",
+        action="store_true",
+        help="Save the entered password in the OS credential store after a successful login.",
     )
     login_parser.add_argument(
         "--org-id",
@@ -405,15 +434,34 @@ def login_command(args: argparse.Namespace, settings: Settings) -> int:
             f"{settings.base_url_env_name}."
         )
 
+    credential_key = args.credential_key.strip()
+    if args.password_stdin and credential_key:
+        raise ValueError("--password-stdin and --credential-key cannot be used together.")
+    if args.save_password and not credential_key:
+        raise ValueError("--save-password requires --credential-key.")
+
     password = None
     if args.password_stdin:
         if sys.stdin.isatty():
             raise ValueError("--password-stdin requires piped or redirected password input.")
         password = sys.stdin.readline().rstrip("\r\n")
+    elif credential_key:
+        password = get_stored_password(
+            base_url=base_url,
+            username=args.username,
+            service=credential_key,
+        )
+        if password is None:
+            if not args.save_password:
+                raise ValueError(
+                    f"No password is stored for credential key {credential_key!r}. "
+                    "Run login once with --save-password."
+                )
+            password = getpass.getpass("Password: ")
 
     with warnings.catch_warnings():
-        if args.password_stdin:
-            # Never let an MFA prompt fall back to the password pipe without a terminal.
+        if args.password_stdin or not sys.stdin.isatty():
+            # Never let a hidden prompt read from non-interactive stdin.
             warnings.simplefilter("error", getpass.GetPassWarning)
         result = run_cli_login(
             settings,
@@ -425,7 +473,16 @@ def login_command(args: argparse.Namespace, settings: Settings) -> int:
             confirm_mfa_type=args.confirm_mfa_type.strip(),
             allow_ephemeral=bool(args.allow_ephemeral),
         )
+    if credential_key:
+        result.auth_state.metadata["password_credential_key"] = credential_key
     SessionStore(settings.state_file).save(result.auth_state)
+    if args.save_password and password:
+        set_stored_password(
+            base_url=base_url,
+            username=args.username,
+            password=password,
+            service=credential_key,
+        )
     print_json(result.to_dict())
     return 0
 
@@ -646,6 +703,25 @@ def refresh_session_command(args: argparse.Namespace) -> int:
     try:
         payload = asyncio.run(refresh_terminal_auth_payload(force=bool(args.force)))
     except (MissingAuthStateError, TerminalSessionRefreshRequiredError) as exc:
+        if args.login_if_expired:
+            try:
+                return recover_expired_terminal_session(args)
+            except (
+                JumpServerMCPError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                getpass.GetPassWarning,
+                httpx.HTTPError,
+            ) as login_exc:
+                print_json(
+                    {
+                        "error": str(login_exc),
+                        "error_type": type(login_exc).__name__,
+                        "previous_session_error": str(exc),
+                    }
+                )
+                return 1
         print_json({"error": str(exc), "error_type": type(exc).__name__})
         return 3
     print_json(payload)
@@ -653,6 +729,54 @@ def refresh_session_command(args: argparse.Namespace) -> int:
     if isinstance(terminal_auth, dict) and terminal_auth.get("cookie_session_authenticated"):
         return 0
     return 1
+
+
+def recover_expired_terminal_session(args: argparse.Namespace) -> int:
+    if not sys.stdin.isatty():
+        raise RuntimeError(
+            "Automatic login recovery requires an interactive terminal because JumpServer "
+            "may request a captcha or MFA answer."
+        )
+
+    settings = Settings.from_env()
+    store = SessionStore(settings.state_file)
+    auth_state = store.load()
+    if auth_state is None:
+        raise MissingAuthStateError(
+            "No auth state exists to identify the JumpServer account. Run login once first."
+        )
+
+    base_url = (settings.base_url or auth_state.base_url).rstrip("/")
+    username = (args.username or str(auth_state.metadata.get("username", ""))).strip()
+    if not username:
+        raise ValueError(
+            "The auth state does not contain a username. Supply --username to recover the session."
+        )
+    password = get_stored_password(
+        base_url=base_url,
+        username=username,
+        service=(
+            args.credential_key.strip()
+            or str(auth_state.metadata.get("password_credential_key", ""))
+            or APP_NAME
+        ),
+    )
+    if password is None:
+        raise ValueError(
+            "No password is saved in the OS credential store for this JumpServer account. "
+            "Run login once with --credential-key and --save-password."
+        )
+
+    result = run_cli_login(
+        settings,
+        base_url=base_url,
+        username=username,
+        password=password,
+        org_id=settings.org_id or auth_state.headers.get("X-JMS-ORG", ""),
+    )
+    store.save(result.auth_state)
+    print_json({**result.to_dict(), "session_recovered": True})
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

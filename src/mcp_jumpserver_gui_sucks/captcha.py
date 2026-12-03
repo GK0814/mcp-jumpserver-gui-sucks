@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-import re
 
 import httpx
 
@@ -41,7 +43,7 @@ def fetch_captcha_challenge(client: httpx.Client, html: str) -> CaptchaChallenge
 
 
 def default_captcha_path(captcha_key: str) -> Path:
-    return Path("/private/tmp") / f"jumpserver-captcha-{captcha_key}.png"
+    return Path(tempfile.gettempdir()) / f"jumpserver-captcha-{captcha_key}.png"
 
 
 def save_captcha_challenge(
@@ -57,13 +59,17 @@ def save_captcha_challenge(
 
 
 def open_captcha_path(path: Path) -> str | None:
-    command = ["open", str(path)] if sys.platform == "darwin" else ["xdg-open", str(path)]
     try:
-        subprocess.run(command, check=True)
+        if sys.platform == "win32":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        else:
+            command = ["open", str(path)] if sys.platform == "darwin" else ["xdg-open", str(path)]
+            subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
-        return f"The image opener command is unavailable for this platform: {command[0]}"
-    except subprocess.CalledProcessError as exc:
-        return f"The image opener command failed with exit status {exc.returncode}."
+        opener = "the Windows default image viewer" if sys.platform == "win32" else command[0]
+        return f"The image opener is unavailable: {opener}"
+    except OSError as exc:
+        return f"The image opener failed: {exc}"
     return None
 
 
